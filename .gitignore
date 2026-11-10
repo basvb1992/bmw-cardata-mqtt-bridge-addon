@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+node_modules/
+data/
+options.json
+bmw-bridge-state.json
+discovered-keys.json
+*.log
+*.pem
+*.key

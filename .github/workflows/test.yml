@@ -1,0 +1,32 @@
+name: Bridge tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [20, 22]
+    defaults:
+      run:
+        working-directory: bmw_mqtt_bridge
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Check JavaScript syntax
+        run: |
+          node --check bridge.js
+          node --check server.js
+          node --check auth-utils.js
+          node --check telemetry-utils.js
+          node --check www/app.js
+      - name: Run bridge regression tests
+        run: npm test

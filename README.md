@@ -28,6 +28,8 @@ A community-built [Home Assistant](https://www.home-assistant.io/) add-on that s
 ## Contributing
 
 Issues and PRs welcome. Please don't include real client IDs, GCIDs, VINs, tokens, or personal notification targets in any issue, PR, or log excerpt you share.
+Regression tests run with `npm test` from `bmw_mqtt_bridge`; the test harness uses mocks and does
+not connect to a real BMW account or MQTT broker. Never commit copied add-on `/data` or options.
 
 ## License
 
