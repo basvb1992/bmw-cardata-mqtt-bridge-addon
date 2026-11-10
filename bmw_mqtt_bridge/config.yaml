@@ -1,8 +1,8 @@
 name: "BMW CarData MQTT Bridge"
-version: "1.1.6"
+version: "1.2.0"
 slug: "bmw_mqtt_bridge"
 description: "Streams BMW CarData vehicle telemetry into MQTT / HA MQTT Discovery"
-url: "https://github.com/basvb1992/HomeAssistant/tree/main/bmw-mqtt-bridge-addon"
+url: "https://github.com/basvb1992/bmw-cardata-mqtt-bridge-addon"
 # Only the two most common HAOS host architectures are enabled by default.
 # Add armv7/armhf/i386 here too if your host needs them (the public node:20-alpine
 # image is multi-arch, so this is just a matter of listing them).
@@ -44,7 +44,7 @@ options:
   vin: ""
   vehicles: []
   login_email: ""
-  notify_service: "mobile_app_bas_prive"
+  notify_service: ""
   discovery_prefix: "homeassistant"
   local_prefix: "bmw/"
   mqtt_discovery: true

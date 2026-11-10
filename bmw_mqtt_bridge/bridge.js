@@ -28,6 +28,18 @@ const crypto = require('crypto');
 const fs = require('fs');
 const mqtt = require('mqtt');
 const { startServer } = require('./server');
+const {
+  isReauthenticationRequired,
+  isRetryable,
+  oauthResponseError,
+  retryDelay,
+} = require('./auth-utils');
+const {
+  availabilityConfig,
+  createFreshnessTracker,
+  migrateDiscoveryConfig,
+  sanitizeId,
+} = require('./telemetry-utils');
 
 const OPTIONS_FILE = '/data/options.json';
 const STATE_FILE = '/data/bmw-bridge-state.json';
@@ -79,7 +91,7 @@ const config = {
   retain: !!options.mqtt_retain,
   discovery: options.mqtt_discovery !== false,
   discoveryPrefix: options.discovery_prefix || 'homeassistant',
-  notifyService: options.notify_service || 'mobile_app_bas_prive',
+  notifyService: options.notify_service || '',
   // Comma-separated key patterns (dotted paths, e.g. "vehicle.drivetrain.batteryManagement.socBms").
   // A trailing "*" matches by prefix, e.g. "vehicle.drivetrain.*". Empty include_keys means
   // "everything is included"; exclude_keys always wins over include_keys.
@@ -118,8 +130,8 @@ function assertConfig() {
   }
   if (!config.notifyService) {
     log(
-      'Note: notify_service is not set - the BMW login link will only appear in this Log, ' +
-        'not as a push notification. Set it via this add-on\'s Web UI (or the Configuration tab).'
+      'Note: notify_service is not set - BMW login requests will use a Home Assistant ' +
+        'persistent notification. Set a push target via this add-on\'s Web UI if desired.'
     );
   }
   return true;
@@ -197,37 +209,66 @@ function generateChallenge(verifier) {
 // ---------------------------------------------------------------------------
 
 function postForm(hostname, urlPath, formObj) {
-  return new Promise((resolve, reject) => {
-    const body = Object.entries(formObj)
-      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
-      .join('&');
-    const req = https.request(
-      {
-        hostname,
-        path: urlPath,
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'Content-Length': Buffer.byteLength(body),
-          Accept: 'application/json',
-        },
-      },
-      res => {
-        let data = '';
-        res.on('data', c => (data += c));
-        res.on('end', () => {
-          try {
-            resolve({ status: res.statusCode, json: JSON.parse(data) });
-          } catch (e) {
-            reject(new Error(`Non-JSON response (status ${res.statusCode}): ${data.slice(0, 200)}`));
-          }
+  const body = Object.entries(formObj)
+    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+    .join('&');
+  return (async () => {
+    let attempt = 0;
+    while (true) {
+      try {
+        const response = await new Promise((resolve, reject) => {
+          const req = https.request(
+            {
+              hostname,
+              path: urlPath,
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'Content-Length': Buffer.byteLength(body),
+                Accept: 'application/json',
+              },
+            },
+            res => {
+              let data = '';
+              res.on('data', c => (data += c));
+              res.on('end', () => {
+                try {
+                  resolve({ status: res.statusCode, json: JSON.parse(data) });
+                } catch (e) {
+                  const parseError = new Error(`Non-JSON response (status ${res.statusCode})`);
+                  parseError.retryable = res.statusCode === 429 || res.statusCode >= 500;
+                  reject(parseError);
+                }
+              });
+            }
+          );
+          req.setTimeout(15000, () => {
+            const timeoutError = new Error('BMW request timed out');
+            timeoutError.code = 'ETIMEDOUT';
+            req.destroy(timeoutError);
+          });
+          req.on('error', reject);
+          req.write(body);
+          req.end();
         });
+        if (response.status === 429 || response.status >= 500) {
+          throw oauthResponseError('BMW request', response);
+        }
+        return response;
+      } catch (e) {
+        const retryable = e.retryable || [
+          'ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'ECONNREFUSED',
+          'ENETUNREACH', 'EHOSTUNREACH',
+        ].includes(e.code);
+        if (!retryable || attempt >= 2) {
+          e.retryable = !!retryable;
+          throw e;
+        }
+        await new Promise(resolve => setTimeout(resolve, 1000 * 2 ** attempt));
+        attempt += 1;
       }
-    );
-    req.on('error', reject);
-    req.write(body);
-    req.end();
-  });
+    }
+  })();
 }
 
 function loadState() {
@@ -262,9 +303,96 @@ async function haNotify(title, message, data) {
       res => {
         let resData = '';
         res.on('data', c => (resData += c));
-        res.on('end', () => resolve({ status: res.statusCode, data: resData }));
+        res.on('end', () => {
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            reject(new Error(`Home Assistant notification failed (HTTP ${res.statusCode})`));
+            return;
+          }
+          resolve({ status: res.statusCode, data: resData });
+        });
       }
     );
+    req.setTimeout(15000, () => {
+      const error = new Error('Home Assistant notification request timed out');
+      error.code = 'ETIMEDOUT';
+      req.destroy(error);
+    });
+    req.on('error', reject);
+    req.write(body);
+    req.end();
+  });
+}
+
+async function haPersistentNotification(title, message) {
+  const body = JSON.stringify({
+    title,
+    message,
+    notification_id: 'bmw_cardata_login_required',
+  });
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: 'supervisor',
+        path: '/core/api/services/persistent_notification/create',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: ['Bearer ', config.supervisorToken].join(''),
+          'Content-Length': Buffer.byteLength(body),
+        },
+      },
+      res => {
+        res.resume();
+        res.on('end', () => {
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            reject(new Error(`Home Assistant persistent notification failed (HTTP ${res.statusCode})`));
+            return;
+          }
+          resolve();
+        });
+      }
+    );
+    req.setTimeout(15000, () => {
+      const error = new Error('Home Assistant persistent notification request timed out');
+      error.code = 'ETIMEDOUT';
+      req.destroy(error);
+    });
+    req.on('error', reject);
+    req.write(body);
+    req.end();
+  });
+}
+
+async function dismissLoginNotification() {
+  const body = JSON.stringify({ notification_id: 'bmw_cardata_login_required' });
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: 'supervisor',
+        path: '/core/api/services/persistent_notification/dismiss',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: ['Bearer ', config.supervisorToken].join(''),
+          'Content-Length': Buffer.byteLength(body),
+        },
+      },
+      res => {
+        res.resume();
+        res.on('end', () => {
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            reject(new Error(`Home Assistant notification dismissal failed (HTTP ${res.statusCode})`));
+            return;
+          }
+          resolve();
+        });
+      }
+    );
+    req.setTimeout(15000, () => {
+      const error = new Error('Home Assistant notification dismissal timed out');
+      error.code = 'ETIMEDOUT';
+      req.destroy(error);
+    });
     req.on('error', reject);
     req.write(body);
     req.end();
@@ -284,29 +412,33 @@ async function startDeviceCodeFlow() {
   });
 
   if (!device.device_code) {
-    throw new Error('Device code request failed: ' + JSON.stringify(device));
+    throw oauthResponseError('BMW device authorization', { status: 400, json: device });
   }
 
   const loginUrl = device.verification_uri_complete || `${device.verification_uri}?user_code=${device.user_code}`;
   const expiresMin = Math.floor((device.expires_in || 600) / 60);
+  const title = 'BMW CarData: login required';
+  const loginMessage =
+    `Open the BMW login page (valid ${expiresMin} min).\n` +
+    `If prompted for a code, enter: ${device.user_code}`;
+  let pushDelivered = false;
   if (config.notifyService) {
-    log('BMW login required. Sending link via HA notify.' + config.notifyService);
-    await haNotify(
-      'BMW CarData: login required',
-      `Tap this notification to open the BMW login page (valid ${expiresMin} min).\n` +
-        `If prompted for a code, enter: ${device.user_code}`,
-      {
+    try {
+      await haNotify(title, loginMessage, {
         url: loginUrl,
         clickAction: loginUrl,
         actions: [{ action: 'URI', title: 'Copy code', uri: `clipboard://${device.user_code}` }],
-      }
-    );
-    log('Verification link sent. Waiting for you to complete login...');
-  } else {
-    log('BMW login required. Set notify_service (Web UI or Configuration tab) to get this as a push notification.');
+      });
+      pushDelivered = true;
+      log('BMW login notification sent. Waiting for approval.');
+    } catch (e) {
+      log('BMW login push notification failed; trying a Home Assistant persistent notification.');
+    }
   }
-  log(loginUrl);
-  log('If prompted for a code on the BMW page, enter:', device.user_code);
+  if (!pushDelivered) {
+    await haPersistentNotification(title, `${loginMessage}\n\n[Open BMW login](${loginUrl})`);
+    log('BMW login prompt delivered as a Home Assistant persistent notification.');
+  }
 
   const intervalMs = (device.interval || 5) * 1000;
   const deadline = Date.now() + (device.expires_in || 600) * 1000;
@@ -330,8 +462,17 @@ async function startDeviceCodeFlow() {
       };
       saveState(state);
       log('BMW login successful. Tokens saved to', STATE_FILE);
+      try {
+        await dismissLoginNotification();
+      } catch (e) {
+        log('Could not dismiss the BMW login notification:', e.message);
+      }
       if (config.notifyService) {
-        await haNotify('BMW CarData', 'Login successful, bridge is starting.');
+        try {
+          await haNotify('BMW CarData', 'Login successful, bridge is starting.');
+        } catch (e) {
+          log('BMW login succeeded, but the completion notification could not be sent:', e.message);
+        }
       }
       return state;
     }
@@ -341,20 +482,26 @@ async function startDeviceCodeFlow() {
       currentInterval += 5000;
       continue;
     }
-    throw new Error('Device code flow failed: ' + JSON.stringify(tok));
+    throw oauthResponseError('BMW device authorization', { status: 400, json: tok });
   }
 
+  try {
+    await dismissLoginNotification();
+  } catch (e) {
+    log('Could not dismiss the expired BMW login notification:', e.message);
+  }
   throw new Error('BMW login timed out (device code expired before login was completed)');
 }
 
 async function refreshTokens(state) {
-  const { json: tok } = await postForm(config.tokenHost, '/gcdm/oauth/token', {
+  const response = await postForm(config.tokenHost, '/gcdm/oauth/token', {
     client_id: config.clientId,
     grant_type: 'refresh_token',
     refresh_token: state.refresh_token,
   });
+  const tok = response.json;
   if (!tok.access_token) {
-    throw new Error('Token refresh failed: ' + JSON.stringify(tok));
+    throw oauthResponseError('BMW token refresh', response);
   }
   const newState = {
     access_token: tok.access_token,
@@ -375,7 +522,8 @@ async function ensureAuthenticated() {
   try {
     return await refreshTokens(state);
   } catch (e) {
-    log('Stored refresh token no longer valid, restarting login flow:', e.message);
+    if (!isReauthenticationRequired(e)) throw e;
+    log('BMW requires a fresh login; sending the approval prompt.');
     return startDeviceCodeFlow();
   }
 }
@@ -387,15 +535,26 @@ async function ensureAuthenticated() {
 let bmwClient = null;
 let localClient = null;
 let refreshTimer = null;
+let refreshFailures = 0;
+let localDiscoveryReady = false;
+let bmwStreamReady = false;
 const discoveredKeys = new Map(); // vin -> Set<key>
+const bridgeDiagnosticsPublished = new Set();
+const retainedStateCleared = new Set();
+const freshness = createFreshnessTracker({
+  prefix: config.localPrefix,
+  setTimer: setTimeout,
+  clearTimer: clearTimeout,
+  publish: (topic, state) => {
+    if (localClient && localClient.connected) {
+      localClient.publish(topic, state, { retain: true, qos: 1 });
+    }
+  },
+});
 
 function buildBmwUsername() {
   if (config.loginEmail) return `${config.gcid}/${config.loginEmail}`;
   return config.gcid;
-}
-
-function sanitizeId(str) {
-  return String(str).replace(/[^a-zA-Z0-9_-]/g, '_');
 }
 
 // Matches `key` against a pattern; a trailing "*" means "starts with".
@@ -504,6 +663,7 @@ function publishDiscovery(vin, key, value, stateTopic) {
     unique_id: objectId,
     state_topic: stateTopic,
     value_template: hasValueField ? '{{ value_json.value }}' : '{{ value }}',
+    ...availabilityConfig(config.localPrefix, vin, key),
     device: {
       identifiers: [`bmw_${sanitizeId(vin)}`],
       // Uses the friendly name from the "vehicles" option (e.g. "BMW X5") if one
@@ -516,14 +676,85 @@ function publishDiscovery(vin, key, value, stateTopic) {
   if (hasValueField && value.unit) {
     discoveryConfig.unit_of_measurement = value.unit;
   }
+  if (hasValueField) discoveryConfig.json_attributes_topic = stateTopic;
 
   const configTopic = `${config.discoveryPrefix}/sensor/${objectId}/config`;
-  localClient.publish(configTopic, JSON.stringify(discoveryConfig), { retain: true });
+  freshness.initialize(vin, key);
+  localClient.publish(configTopic, JSON.stringify(discoveryConfig), { retain: true, qos: 1 });
+}
+
+function publishAvailability(availability) {
+  if (!localClient || !localClient.connected) return;
+  localClient.publish(
+    `${config.localPrefix}bridge/availability`,
+    availability,
+    { retain: true, qos: 1 }
+  );
+}
+
+function publishConnectionAvailability() {
+  publishAvailability(
+    bmwClient && bmwClient.connected && bmwStreamReady && localDiscoveryReady ? 'online' : 'offline'
+  );
+}
+
+function publishBridgeDiagnostics(vin) {
+  if (!localClient || !localClient.connected) return;
+  const id = `bmw_${sanitizeId(vin)}_bridge_connection`;
+  if (!bridgeDiagnosticsPublished.has(vin)) {
+    const topic = `${config.discoveryPrefix}/binary_sensor/${id}/config`;
+    localClient.publish(topic, JSON.stringify({
+      name: 'CarData Connection',
+      unique_id: id,
+      state_topic: `${config.localPrefix}bridge/availability`,
+      payload_on: 'online',
+      payload_off: 'offline',
+      device_class: 'connectivity',
+      entity_category: 'diagnostic',
+      device: {
+        identifiers: [`bmw_${sanitizeId(vin)}`],
+        name: config.vehicleNames.get(vin) ? `BMW ${config.vehicleNames.get(vin)}` : `BMW ${vin}`,
+        manufacturer: 'BMW',
+        model: 'CarData',
+      },
+    }), { retain: true });
+
+    const timestampId = `bmw_${sanitizeId(vin)}_last_data_received`;
+    const timestampTopic = `${config.localPrefix}${vin}/bridge/last_seen`;
+    localClient.publish(`${config.discoveryPrefix}/sensor/${timestampId}/config`, JSON.stringify({
+      name: 'Last Data Received',
+      unique_id: timestampId,
+      state_topic: timestampTopic,
+      device_class: 'timestamp',
+      entity_category: 'diagnostic',
+      device: {
+        identifiers: [`bmw_${sanitizeId(vin)}`],
+        name: config.vehicleNames.get(vin) ? `BMW ${config.vehicleNames.get(vin)}` : `BMW ${vin}`,
+        manufacturer: 'BMW',
+        model: 'CarData',
+      },
+    }), { retain: true });
+    bridgeDiagnosticsPublished.add(vin);
+  }
+}
+
+function publishDataTimestamp(vin) {
+  if (!localClient || !localClient.connected) return;
+  const timestampTopic = `${config.localPrefix}${vin}/bridge/last_seen`;
+  localClient.publish(timestampTopic, new Date().toISOString(), { retain: true });
 }
 
 function publishLocal(vin, payload) {
+  if (!localClient || !localClient.connected) return;
   const baseTopic = `${config.localPrefix}${vin}`;
   const opts = { retain: config.retain };
+  const publishState = (topic, data) => {
+    if (!config.retain && !retainedStateCleared.has(topic)) {
+      localClient.publish(topic, '', { retain: true, qos: 1 });
+      retainedStateCleared.add(topic);
+    }
+    localClient.publish(topic, data, opts);
+  };
 
   // Apply include_keys/exclude_keys filtering to payload.data before publishing
   // anything, so excluded parameters never reach MQTT (base topic included).
@@ -535,14 +766,15 @@ function publishLocal(vin, payload) {
     }
   }
 
-  localClient.publish(baseTopic, JSON.stringify(outgoing), opts);
+  publishState(baseTopic, JSON.stringify(outgoing));
 
   if ((config.splitTopics || config.discovery) && outgoing && typeof outgoing.data === 'object') {
     for (const [key, value] of Object.entries(outgoing.data)) {
       const keyTopic = `${baseTopic}/${key}`;
-      localClient.publish(keyTopic, JSON.stringify(value), opts);
+      publishState(keyTopic, JSON.stringify(value));
       if (config.discovery) {
         publishDiscovery(vin, key, value, keyTopic);
+        freshness.mark(vin, key, value);
       }
     }
   }
@@ -565,20 +797,74 @@ function connectLocalBroker() {
     password: config.localPassword || undefined,
     clientId: 'bmw-mqtt-bridge-addon',
     connectTimeout: 30000,
+    will: {
+      topic: `${config.localPrefix}bridge/availability`,
+      payload: 'offline',
+      qos: 1,
+      retain: true,
+    },
   });
-  localClient.on('connect', () => log('Connected to local broker', url));
+  localClient.on('connect', () => {
+    log('Connected to local broker', url);
+    localDiscoveryReady = !config.discovery;
+    freshness.reset();
+    discoveredKeys.clear();
+    bridgeDiagnosticsPublished.clear();
+    retainedStateCleared.clear();
+    publishAvailability('offline');
+    for (const vin of config.vins) publishBridgeDiagnostics(vin);
+    if (!config.discovery) {
+      publishConnectionAvailability();
+      return;
+    }
+    localClient.subscribe(`${config.discoveryPrefix}/sensor/+/config`, { qos: 1 }, (err, granted) => {
+      if (err || !granted || !granted.length || granted.some(item => item.qos > 2)) {
+        log('Could not inspect existing BMW discovery configurations:', err ? err.message : 'subscription denied');
+        return;
+      }
+      localDiscoveryReady = true;
+      publishConnectionAvailability();
+    });
+  });
+  localClient.on('message', (topic, message) => {
+    if (!config.vins.some(vin => topic.startsWith(`${config.discoveryPrefix}/sensor/bmw_${sanitizeId(vin)}_`))) {
+      return;
+    }
+    let original;
+    try {
+      original = JSON.parse(message.toString());
+    } catch (e) {
+      log('Could not migrate a BMW discovery configuration: invalid JSON');
+      return;
+    }
+    const migrated = migrateDiscoveryConfig(topic, original, {
+      prefix: config.localPrefix,
+      discoveryPrefix: config.discoveryPrefix,
+      vins: config.vins,
+    });
+    if (!migrated) return;
+    freshness.initialize(migrated.vin, migrated.key);
+    if (JSON.stringify(original) !== JSON.stringify(migrated.config)) {
+      localClient.publish(topic, JSON.stringify(migrated.config), { retain: true, qos: 1 });
+    }
+  });
   localClient.on('error', err => log('Local broker error:', err.message));
   localClient.on('reconnect', () => log('Local broker: reconnecting...'));
-  localClient.on('close', () => log('Local broker: connection closed'));
+  localClient.on('close', () => {
+    localDiscoveryReady = false;
+    log('Local broker: connection closed');
+  });
   localClient.on('offline', () => log('Local broker: offline (not connected)'));
 }
 
 function connectBmwBroker(state) {
+  bmwStreamReady = false;
+  publishAvailability('offline');
   if (bmwClient) {
     bmwClient.end(true);
   }
   const url = `mqtts://${config.bmwHost}:${config.bmwPort}`;
-  bmwClient = mqtt.connect(url, {
+  const client = mqtt.connect(url, {
     username: buildBmwUsername(),
     password: state.id_token,
     clientId: `bmw-bridge-${config.gcid}`,
@@ -586,58 +872,115 @@ function connectBmwBroker(state) {
     clean: true,
     reconnectPeriod: 10000,
   });
+  bmwClient = client;
 
-  bmwClient.on('connect', () => {
+  client.on('connect', () => {
     const msLeft = state.expires_at - Date.now();
     log(`Connected to BMW CarData MQTT broker (token expires in ${Math.round(msLeft / 1000)}s)`);
+    bmwStreamReady = false;
+    publishConnectionAvailability();
+    for (const vin of config.vins) publishBridgeDiagnostics(vin);
+    let remaining = config.vins.length;
+    let failed = false;
     for (const vin of config.vins) {
       const topic = `${config.gcid}/${vin}`;
-      bmwClient.subscribe(topic, err => {
-        if (err) log(`Subscribe failed for ${topic}:`, err.message);
-        else log('Subscribed to', topic);
+      client.subscribe(topic, (err, granted) => {
+        if (err || !granted || !granted.length || granted.some(item => item.qos > 2)) {
+          failed = true;
+          log('BMW vehicle stream subscription failed:', err ? err.message : 'subscription denied');
+        } else {
+          log('Subscribed to a configured BMW vehicle stream.');
+        }
+        remaining -= 1;
+        if (remaining === 0 && bmwClient === client && client.connected) {
+          bmwStreamReady = !failed;
+          publishConnectionAvailability();
+        }
       });
     }
   });
-  bmwClient.on('reconnect', () => log('BMW broker: reconnecting...'));
-  bmwClient.on('close', () => log('BMW broker: connection closed'));
-  bmwClient.on('offline', () => log('BMW broker: offline (not connected)'));
-  bmwClient.on('disconnect', packet => log('BMW broker: server sent DISCONNECT', JSON.stringify(packet && packet.properties)));
+  client.on('reconnect', () => log('BMW broker: reconnecting...'));
+  client.on('close', () => {
+    if (bmwClient === client) {
+      bmwStreamReady = false;
+      publishAvailability('offline');
+    }
+    log('BMW broker: connection closed');
+  });
+  client.on('offline', () => {
+    if (bmwClient === client) {
+      bmwStreamReady = false;
+      publishAvailability('offline');
+    }
+    log('BMW broker: offline (not connected)');
+  });
+  client.on('disconnect', packet => {
+    if (bmwClient === client) {
+      bmwStreamReady = false;
+      publishAvailability('offline');
+    }
+    log('BMW broker: server sent DISCONNECT', JSON.stringify(packet && packet.properties));
+  });
 
-  bmwClient.on('message', (topic, message) => {
+  client.on('message', (topic, message) => {
     const vin = topic.split('/').pop();
     try {
       const payload = JSON.parse(message.toString());
       if (payload && typeof payload.data === 'object') {
+        if (localClient && localClient.connected) {
+          publishBridgeDiagnostics(vin);
+          publishDataTimestamp(vin);
+        }
         for (const [key, value] of Object.entries(payload.data)) {
           recordDiscoveredKey(key, value);
         }
       }
       publishLocal(vin, payload);
     } catch (e) {
-      log('Failed to parse BMW message on', topic, e.message);
+      log('Failed to process a BMW message:', e.message);
     }
   });
 
-  bmwClient.on('error', err => log('BMW broker error:', err.message));
+  client.on('error', err => log('BMW broker error:', err.message));
 }
 
-async function scheduleRefresh(state) {
+async function scheduleRefresh(state, delayOverride) {
   if (refreshTimer) clearTimeout(refreshTimer);
-  const refreshInMs = Math.max(state.expires_at - Date.now() - 5 * 60 * 1000, 30 * 1000);
+  const refreshInMs = delayOverride !== undefined
+    ? delayOverride
+    : state
+      ? Math.max(state.expires_at - Date.now() - 5 * 60 * 1000, 30 * 1000)
+      : retryDelay(refreshFailures++);
   log(
     `Token refresh scheduled in ${Math.round(refreshInMs / 1000)}s` +
-      ` (expires_at=${new Date(state.expires_at).toISOString()}, now=${new Date().toISOString()})`
+      (state ? ` (expires_at=${new Date(state.expires_at).toISOString()})` : ' (authentication recovery)') +
+      `, now=${new Date().toISOString()}`
   );
   refreshTimer = setTimeout(async () => {
     try {
-      const newState = await refreshTokens(state);
+      const newState = state ? await refreshTokens(state) : await ensureAuthenticated();
+      refreshFailures = 0;
       connectBmwBroker(newState); // id_token (MQTT password) changed, reconnect
       scheduleRefresh(newState);
     } catch (e) {
-      log('Refresh failed, restarting auth flow:', e.message);
-      const newState = await startDeviceCodeFlow();
-      connectBmwBroker(newState);
-      scheduleRefresh(newState);
+      if (isReauthenticationRequired(e)) {
+        log('BMW requires a fresh login; sending the approval prompt.');
+        try {
+          const newState = await startDeviceCodeFlow();
+          refreshFailures = 0;
+          connectBmwBroker(newState);
+          scheduleRefresh(newState);
+          return;
+        } catch (authError) {
+          log('BMW login flow could not complete:', authError.message);
+          state = null;
+        }
+      } else {
+        log('BMW token refresh failed; retrying without requesting a new login:', e.message);
+      }
+      const delay = retryDelay(refreshFailures++);
+      log(`BMW authentication recovery will retry in ${Math.round(delay / 1000)} seconds.`);
+      scheduleRefresh(state, delay);
     }
   }, refreshInMs);
 }
@@ -647,12 +990,23 @@ async function main() {
   // loads (showing config problems, if any) instead of spinning forever
   // because nothing is listening on WEB_UI_PORT.
   startServer({ port: WEB_UI_PORT, config, getDiscovered: getDiscoveredKeyList, getConfigProblems });
+  if (config.localHost) connectLocalBroker();
   if (!assertConfig()) {
     log('Web UI is up, but BMW/MQTT connections are paused until the missing configuration above is filled in.');
     return;
   }
-  const state = await ensureAuthenticated();
-  connectLocalBroker();
+  let state;
+  let attempt = 0;
+  while (!state) {
+    try {
+      state = await ensureAuthenticated();
+    } catch (e) {
+      if (!isRetryable(e)) throw e;
+      const delay = retryDelay(attempt++);
+      log(`Temporary BMW authentication error; retrying in ${Math.round(delay / 1000)} seconds.`);
+      await new Promise(resolve => setTimeout(resolve, delay));
+    }
+  }
   connectBmwBroker(state);
   scheduleRefresh(state);
 }

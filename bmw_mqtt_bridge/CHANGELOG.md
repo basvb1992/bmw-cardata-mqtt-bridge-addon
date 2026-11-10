@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.0
+
+- Retry temporary OAuth/network failures; only an invalid refresh grant starts
+  interactive login. Use a Home Assistant persistent notification when push is
+  unavailable, and never write the temporary login code or link to logs.
+- Migrate retained discovery and track each BMW source timestamp independently.
+  Stale or unverified values and disconnected streams become unavailable, while
+  connection and message-arrival diagnostics remain visible.
+- Connect to the local broker before BMW authentication and clear obsolete
+  retained state when retention is disabled.
+
 ## 1.1.6
 
 - Added diagnostic logging for the BMW CarData MQTT broker connection

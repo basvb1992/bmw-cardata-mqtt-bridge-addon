@@ -6,9 +6,10 @@ A community-built [Home Assistant](https://www.home-assistant.io/) add-on that s
 
 ## What it does
 
-- Authenticates to BMW CarData using the OAuth2 device-code flow (you approve a one-time login link, sent to you via a Home Assistant `notify.*` service).
+- Authenticates to BMW CarData using the OAuth2 device-code flow (approve the one-time login link sent by a Home Assistant `notify.*` service or persistent notification).
 - Subscribes to your vehicle(s)' telemetry stream from BMW's MQTT broker.
 - Republishes that telemetry to your **local** MQTT broker (e.g. Mosquitto), optionally split per-key and with MQTT Discovery config topics so entities appear automatically in Home Assistant.
+- Marks discovered values unavailable when the stream is down or the individual BMW source timestamp is stale or missing.
 - Runs entirely inside Home Assistant as a Supervisor-managed add-on — no external scripts, `.env` files, or long-lived access tokens to manage on a separate machine.
 
 ## Install

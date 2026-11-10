@@ -18,7 +18,7 @@ add-on.
 | `gcid` | Yes | Your BMW GCID (account identifier). Masked in the UI. |
 | `vin` | Yes | Vehicle VIN(s), comma-separated for multiple vehicles. |
 | `login_email` | No | Only needed if BMW's MQTT username isn't just your GCID. |
-| `notify_service` | No | The Home Assistant `notify.*` service (without the `notify.` prefix, e.g. `mobile_app_yourphone`) used to send the one-time BMW login link. Easiest to set from the **Web UI** (see below) instead of typing it here — without it the login link only shows up in the Log. |
+| `notify_service` | No | The Home Assistant `notify.*` service (without the `notify.` prefix, e.g. `mobile_app_yourphone`) used to send the one-time BMW login link. Set it in the **Web UI**, or use the Home Assistant persistent notification when it is unset or delivery fails. |
 | `discovery_prefix` | No | MQTT Discovery prefix, default `homeassistant`. |
 | `local_prefix` | No | Local MQTT topic prefix for published telemetry, default `bmw/`. |
 | `mqtt_discovery` | No | Enable Home Assistant MQTT Discovery, default `true`. |
@@ -41,6 +41,14 @@ To open it: once the add-on is started, go to its **Info** tab and click **OPEN 
 What it does:
 - **Login notification device** — a dropdown of your instance's actual `notify.*`
   services (fetched live from Home Assistant), instead of typing a service name by hand.
+- **BMW reauthentication** — an explicitly invalid refresh grant triggers a
+  time-limited approval prompt. Complete it on BMW's site; the code and link are
+  not written to the add-on log. Transient OAuth failures are retried instead.
+- **Connection health** — existing and new MQTT-discovered entities become unavailable
+  when the BMW stream is down or their own BMW source timestamp is invalid or older
+  than six hours. Values expire independently. Existing retained discovery is migrated
+  at startup; raw MQTT data remains available to other subscribers. The last-data-received
+  diagnostic records message arrival, not the age of every value.
 - **Telemetry parameters** — a searchable, checkbox list of every parameter the bridge
   has seen so far, grouped by category (e.g. `vehicle.drivetrain`, `vehicle.cabin`).
   Parameters appear here **live** as your car sends them — there's no fixed "first run"
@@ -99,7 +107,7 @@ Examples:
 2. Fill in the Configuration tab (see table above) and **Save**.
 3. **Start** the add-on and open the **Log** tab.
 4. Open the **Web UI** (Info tab → **OPEN WEB UI**) to pick your notification device and telemetry parameters — or set `notify_service` manually in the Configuration tab if you prefer.
-5. On first run you'll get a push notification (via your configured `notify_service`, if set — otherwise check the Log) with a one-time BMW login link — tap it and log in with your BMW account to authorize CarData streaming.
+5. On first run you'll get a push notification (via your configured `notify_service`) or a Home Assistant persistent notification with a one-time BMW login link. Open it and log in with your BMW account to authorize CarData streaming.
 6. Once authorized, telemetry starts flowing to your local MQTT broker, and (if `mqtt_discovery` is enabled) entities appear automatically in Home Assistant.
 
 ## Notes
