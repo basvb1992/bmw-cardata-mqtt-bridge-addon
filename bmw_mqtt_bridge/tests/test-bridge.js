@@ -138,11 +138,26 @@ async function bridgeHarness(notifyService = 'mobile_test') {
     writeFileSync() {},
   };
   class Client extends EventEmitter {
-    constructor(url) { super(); this.url = url; this.connected = false; this.publications = []; }
+    constructor(url, options) {
+      super();
+      this.url = url;
+      this.options = options;
+      this.connected = false;
+      this.publications = [];
+      this.subscriptions = [];
+      this.rememberedTopics = new Set();
+      this.rejectSubscription = false;
+    }
     publish(topic, data, opts) { this.publications.push({ topic, data, opts }); }
     subscribe(topic, optionsOrCallback, callback) {
       const cb = typeof optionsOrCallback === 'function' ? optionsOrCallback : callback;
-      cb(null, [{ topic, qos: 0 }]);
+      this.subscriptions.push(topic);
+      if (this.options.resubscribe !== false && this.rememberedTopics.has(topic)) {
+        cb(null, []);
+      } else {
+        if (this.options.resubscribe !== false) this.rememberedTopics.add(topic);
+        cb(null, [{ topic, qos: this.rejectSubscription ? 128 : 0 }]);
+      }
     }
     end() { this.connected = false; this.emit('close'); }
   }
@@ -177,7 +192,7 @@ async function bridgeHarness(notifyService = 'mobile_test') {
   const addonDir = path.resolve(__dirname, '..');
   const fakeRequire = name => {
     if (name === 'fs') return fakeFs;
-    if (name === 'mqtt') return { connect: url => { const c = new Client(url); clients.push(c); return c; } };
+    if (name === 'mqtt') return { connect: (url, options) => { const c = new Client(url, options); clients.push(c); return c; } };
     if (name === 'http' || name === 'https') return { request: (request, cb) => fakeRequest(name, request, cb) };
     if (name === './server') return { startServer() {} };
     if (name.startsWith('./')) return require(path.join(addonDir, name));
@@ -202,6 +217,30 @@ async function bridgeHarness(notifyService = 'mobile_test') {
   assert.ok(bmw, 'BMW stream connects after token refresh');
   return { local, bmw, sandbox, calls, logs };
 }
+
+test('BMW reconnect explicitly verifies subscriptions and restores bridge availability', async () => {
+  const { local, bmw } = await bridgeHarness();
+  assert.equal(bmw.options.keepalive, 30);
+  assert.equal(bmw.options.resubscribe, false);
+  bmw.connected = true;
+  bmw.emit('connect');
+  assert.equal(local.publications.filter(p => p.topic === 'bmw/bridge/availability').at(-1).data, 'online');
+  bmw.connected = false;
+  bmw.emit('close');
+  assert.equal(local.publications.filter(p => p.topic === 'bmw/bridge/availability').at(-1).data, 'offline');
+  bmw.connected = true;
+  bmw.emit('connect');
+  assert.deepEqual(bmw.subscriptions, ['test-account/TESTVIN', 'test-account/TESTVIN']);
+  assert.equal(local.publications.filter(p => p.topic === 'bmw/bridge/availability').at(-1).data, 'online');
+});
+
+test('a denied BMW vehicle subscription keeps the bridge offline', async () => {
+  const { local, bmw } = await bridgeHarness();
+  bmw.rejectSubscription = true;
+  bmw.connected = true;
+  bmw.emit('connect');
+  assert.equal(local.publications.filter(p => p.topic === 'bmw/bridge/availability').at(-1).data, 'offline');
+});
 
 test('bridge migrates old discovery and tracks each received key through disconnect', async () => {
   const { local, bmw } = await bridgeHarness();

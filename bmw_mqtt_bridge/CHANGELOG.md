@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.1
+
+- Send BMW MQTT keepalives before a 60-second idle timeout and explicitly
+  verify the vehicle subscriptions after each reconnect.
+
 ## 1.2.0
 
 - Retry temporary OAuth/network failures; only an invalid refresh grant starts

@@ -870,7 +870,9 @@ function connectBmwBroker(state) {
     clientId: `bmw-bridge-${config.gcid}`,
     protocolVersion: 5,
     clean: true,
+    keepalive: 30,
     reconnectPeriod: 10000,
+    resubscribe: false, // Each connection explicitly subscribes and verifies every VIN.
   });
   bmwClient = client;
 
