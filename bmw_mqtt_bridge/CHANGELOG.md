@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.2
+
+- Show each parameter's BMW source time and freshness separately from bridge
+  arrival time. Replayed, stale and legacy timestamp-free values are not fresh SOC.
+- Refresh metadata for existing parameters without losing checkbox selection
+  or keyboard focus, and show failed polling explicitly.
+- Retry discovery-metadata persistence after a filesystem failure.
+
 ## 1.2.1
 
 - Send BMW MQTT keepalives before a 60-second idle timeout and explicitly

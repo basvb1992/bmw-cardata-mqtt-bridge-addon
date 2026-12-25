@@ -34,6 +34,23 @@ function freshUntil(value, now, maxAge = MAX_TELEMETRY_AGE_MS) {
   return timestamp + maxAge;
 }
 
+function describeTelemetry(info, now = Date.now()) {
+  const sourceTimestamp = typeof info.sourceTimestamp === 'string' ? info.sourceTimestamp : null;
+  const timestamp = sourceTimestamp === null ? NaN : Date.parse(sourceTimestamp);
+  const validTimestamp = Number.isFinite(timestamp) && timestamp <= now;
+  let freshness;
+  if (sourceTimestamp === null) freshness = 'unknown';
+  else if (!validTimestamp) freshness = 'invalid';
+  else if (info.sample == null) freshness = 'missing_value';
+  else freshness = freshUntil({ value: info.sample, timestamp: sourceTimestamp }, now) === null ? 'stale' : 'fresh';
+  return {
+    ...info,
+    sourceTimestamp,
+    sourceAgeSeconds: validTimestamp ? Math.floor((now - timestamp) / 1000) : null,
+    freshness,
+  };
+}
+
 function migrateDiscoveryConfig(topic, original, { prefix, discoveryPrefix, vins }) {
   if (!original || typeof original !== 'object' || typeof original.state_topic !== 'string') return null;
   for (const vin of vins) {
@@ -107,6 +124,7 @@ module.exports = {
   MAX_TELEMETRY_AGE_MS,
   availabilityConfig,
   createFreshnessTracker,
+  describeTelemetry,
   freshUntil,
   keyAvailabilityTopic,
   migrateDiscoveryConfig,

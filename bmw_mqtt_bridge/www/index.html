@@ -41,6 +41,11 @@
         &mdash; this list updates live, no restart needed to see new parameters. Unchecked
         parameters are simply not published to MQTT / discovered in Home Assistant.
       </p>
+      <p class="hint">
+        Freshness uses the BMW source timestamp, not the time the bridge received the message.
+        Hover over the status to see both. A connected bridge does not guarantee fresh SOC;
+        source times for older saved samples stay unknown until BMW sends another value.
+      </p>
       <div class="toolbar">
         <input type="search" id="search" placeholder="Filter parameters…" />
         <button id="selectAll" type="button">Select all</button>

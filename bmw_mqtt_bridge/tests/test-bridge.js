@@ -14,6 +14,7 @@ const {
 const {
   MAX_TELEMETRY_AGE_MS,
   createFreshnessTracker,
+  describeTelemetry,
   freshUntil,
   keyAvailabilityTopic,
   migrateDiscoveryConfig,
@@ -88,6 +89,40 @@ test('key availability expires independently and cannot be revived by old teleme
   assert.equal(published.at(-1).state, 'offline');
   tracker.initialize('VIN', 'key');
   assert.equal(published.length, 4);
+});
+
+test('source telemetry freshness is independent of recent bridge arrival and valid zero values', () => {
+  const now = Date.parse('2026-12-25T10:00:00Z');
+  const received = new Date(now).toISOString();
+  const fresh = { sample: 0, lastSeen: received, sourceTimestamp: new Date(now - 1000).toISOString() };
+  assert.equal(describeTelemetry(fresh, now).freshness, 'fresh');
+  assert.equal(describeTelemetry(fresh, now).sourceAgeSeconds, 1);
+  assert.equal(describeTelemetry({ ...fresh, sourceTimestamp: new Date(now - MAX_TELEMETRY_AGE_MS).toISOString() }, now).freshness, 'stale');
+  assert.equal(describeTelemetry({ sample: 40, lastSeen: received }, now).freshness, 'unknown');
+  assert.equal(describeTelemetry({ ...fresh, sourceTimestamp: new Date(now + 1).toISOString() }, now).freshness, 'invalid');
+  assert.equal(describeTelemetry({ ...fresh, sourceTimestamp: 'invalid' }, now).freshness, 'invalid');
+  assert.equal(describeTelemetry({ ...fresh, sample: null }, now).freshness, 'missing_value');
+});
+
+test('source timestamps survive discovery and replayed old SOC is still stale', async () => {
+  const { bmw, sandbox } = await bridgeHarness();
+  bmw.connected = true;
+  bmw.emit('connect');
+  const key = 'vehicle.powertrain.electric.battery.stateOfCharge.displayed';
+  const timestamp = new Date(Date.now() - MAX_TELEMETRY_AGE_MS - 1000).toISOString();
+  bmw.emit('message', 'test-account/TESTVIN', Buffer.from(JSON.stringify({
+    data: { [key]: { value: 40, timestamp, unit: 'percent' } },
+  })));
+  const info = JSON.parse(vm.runInContext('JSON.stringify(getDiscoveredKeyList())', sandbox))[0];
+  assert.equal(info.sourceTimestamp, timestamp);
+  assert.equal(info.freshness, 'stale');
+  assert.ok(info.sourceAgeSeconds >= MAX_TELEMETRY_AGE_MS / 1000);
+  bmw.emit('message', 'test-account/TESTVIN', Buffer.from(JSON.stringify({
+    data: { [key]: { value: 0, timestamp: new Date().toISOString(), unit: 'percent' } },
+  })));
+  const updated = JSON.parse(vm.runInContext('JSON.stringify(getDiscoveredKeyList())', sandbox))[0];
+  assert.equal(updated.sample, 0);
+  assert.equal(updated.freshness, 'fresh');
 });
 
 test('existing retained BMW discovery is migrated without touching unrelated entities', () => {
@@ -215,8 +250,19 @@ async function bridgeHarness(notifyService = 'mobile_test') {
   await new Promise(resolve => setImmediate(resolve));
   const bmw = clients[1];
   assert.ok(bmw, 'BMW stream connects after token refresh');
-  return { local, bmw, sandbox, calls, logs };
+  return { local, bmw, sandbox, calls, logs, fakeFs };
 }
+
+test('failed discovery persistence is retried without waiting for new vehicle data', async () => {
+  const { sandbox, fakeFs, logs } = await bridgeHarness();
+  let writes = 0;
+  fakeFs.writeFileSync = () => {
+    if (++writes === 1) throw new Error('simulated disk failure');
+  };
+  vm.runInContext("recordDiscoveredKey('soc', {value: 40, timestamp: new Date().toISOString()}); flushDiscoveredKeys(); flushDiscoveredKeys()", sandbox);
+  assert.equal(writes, 2);
+  assert.ok(logs.some(line => line.includes('Could not persist discovered-keys.json')));
+});
 
 test('BMW reconnect explicitly verifies subscriptions and restores bridge availability', async () => {
   const { local, bmw } = await bridgeHarness();

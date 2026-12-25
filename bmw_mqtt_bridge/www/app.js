@@ -6,7 +6,12 @@
 
   async function fetchJson(url, opts) {
     const res = await fetch(url, opts);
-    const body = await res.json().catch(() => ({}));
+    let body;
+    try {
+      body = await res.json();
+    } catch (e) {
+      throw new Error(`Invalid JSON response (${res.status})`);
+    }
     if (!res.ok) throw new Error(body.error || `Request failed (${res.status})`);
     return body;
   }
@@ -34,6 +39,8 @@
 
   function render() {
     const groupsEl = document.getElementById('groups');
+    const focusedKey = document.activeElement?.dataset?.key;
+    const focusedGroup = document.activeElement?.dataset?.group;
     const filter = document.getElementById('search').value.trim().toLowerCase();
     const groups = new Map();
     for (const item of discovered) {
@@ -59,6 +66,7 @@
       const groupChecked = items.every(i => isChecked(i.key));
       const groupCb = document.createElement('input');
       groupCb.type = 'checkbox';
+      groupCb.dataset.group = g;
       groupCb.checked = groupChecked;
       groupCb.addEventListener('change', () => {
         for (const item of items) setChecked(item.key, groupCb.checked);
@@ -77,6 +85,7 @@
         row.className = 'key-row';
         const cb = document.createElement('input');
         cb.type = 'checkbox';
+        cb.dataset.key = item.key;
         cb.checked = isChecked(item.key);
         cb.addEventListener('change', () => {
           setChecked(item.key, cb.checked);
@@ -94,6 +103,19 @@
           sampleSpan.textContent = sampleText + (item.unit ? ' ' + item.unit : '');
           row.appendChild(sampleSpan);
         }
+        const freshness = document.createElement('span');
+        freshness.className = 'key-freshness';
+        freshness.dataset.freshness = item.freshness || 'unknown';
+        const age = item.sourceAgeSeconds == null ? '' : ` (${(item.sourceAgeSeconds / 3600).toFixed(1)} h)`;
+        freshness.textContent = {
+          fresh: 'Fresh',
+          stale: 'Stale' + age,
+          unknown: 'Source time unknown',
+          invalid: 'Invalid source time',
+          missing_value: 'No value',
+        }[item.freshness] || 'Source time unknown';
+        freshness.title = `BMW source: ${item.sourceTimestamp || 'unknown'}; bridge received: ${item.lastSeen || 'unknown'}`;
+        row.appendChild(freshness);
         keysDiv.appendChild(row);
       }
       groupDiv.appendChild(keysDiv);
@@ -103,6 +125,10 @@
     document.getElementById('count').textContent = discovered.length
       ? `${shown} / ${discovered.length} parameters`
       : 'No parameters discovered yet — waiting for BMW telemetry…';
+    const focus = Array.from(groupsEl.querySelectorAll('input')).find(input =>
+      (focusedKey && input.dataset.key === focusedKey) ||
+      (focusedGroup && input.dataset.group === focusedGroup));
+    if (focus) focus.focus({ preventScroll: true });
   }
 
   function renderConfigWarning(problems) {
@@ -140,14 +166,15 @@
   async function pollForNewKeys() {
     try {
       const state = await fetchJson('api/state');
-      const existing = new Set(discovered.map(i => i.key));
-      const hasNew = (state.keys || []).some(i => !existing.has(i.key));
-      if (hasNew) {
-        discovered = state.keys;
+      const keys = state.keys || [];
+      if (JSON.stringify(keys) !== JSON.stringify(discovered)) {
+        discovered = keys;
         render();
       }
+      const status = document.getElementById('status');
+      if (status.textContent.startsWith('Telemetry refresh failed:')) status.textContent = '';
     } catch (e) {
-      /* ignore transient poll errors */
+      document.getElementById('status').textContent = 'Telemetry refresh failed: ' + e.message;
     }
   }
 

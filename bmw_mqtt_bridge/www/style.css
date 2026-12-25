@@ -63,9 +63,12 @@ button.primary {
   padding: 0.25rem 0;
 }
 .group-keys { margin-left: 1.5rem; }
-.key-row { display: flex; align-items: baseline; gap: 0.5rem; padding: 0.15rem 0; font-size: 0.9rem; }
+.key-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.5rem; padding: 0.15rem 0; font-size: 0.9rem; }
 .key-row .key-name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .key-row .key-sample { opacity: 0.6; font-size: 0.8rem; }
+.key-row .key-name { overflow-wrap: anywhere; }
+.key-freshness { font-size: 0.8rem; }
+.key-freshness[data-freshness=stale], .key-freshness[data-freshness=invalid] { color: #b3820a; font-weight: 600; }
 .save-bar {
   display: flex;
   align-items: center;

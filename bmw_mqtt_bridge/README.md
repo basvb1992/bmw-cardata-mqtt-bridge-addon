@@ -54,6 +54,10 @@ What it does:
   Parameters appear here **live** as your car sends them — there's no fixed "first run"
   discovery window, so if something you expect is missing, drive around a bit and check
   back; the page polls for new parameters automatically without needing a reload.
+- **Source freshness** -- every parameter shows whether its actual BMW source
+  timestamp is fresh, older than six hours, invalid or unknown. Arrival time is
+  separate in the tooltip. Old persisted entries without source timestamps stay
+  unknown until BMW sends new data; this release does not fabricate fresh SOC.
 - **Save & restart add-on** — writes your selections back to the add-on's own options
   (via the Supervisor API) and restarts the container so they take effect immediately.
 

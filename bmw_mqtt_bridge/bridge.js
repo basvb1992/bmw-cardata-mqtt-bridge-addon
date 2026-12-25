@@ -37,6 +37,7 @@ const {
 const {
   availabilityConfig,
   createFreshnessTracker,
+  describeTelemetry,
   migrateDiscoveryConfig,
   sanitizeId,
 } = require('./telemetry-utils');
@@ -164,15 +165,16 @@ function recordDiscoveredKey(key, value) {
     unit: unit !== undefined ? unit : existing && existing.unit,
     sample,
     lastSeen: new Date().toISOString(),
+    sourceTimestamp: isObj && typeof value.timestamp === 'string' ? value.timestamp : null,
   });
   discoveredKeyInfoDirty = true;
 }
 
 function flushDiscoveredKeys() {
   if (!discoveredKeyInfoDirty) return;
-  discoveredKeyInfoDirty = false;
   try {
     fs.writeFileSync(DISCOVERED_FILE, JSON.stringify(Object.fromEntries(discoveredKeyInfo), null, 2));
+    discoveredKeyInfoDirty = false;
   } catch (e) {
     log('Could not persist discovered-keys.json:', e.message);
   }
@@ -181,7 +183,7 @@ function flushDiscoveredKeys() {
 setInterval(flushDiscoveredKeys, 15000);
 
 function getDiscoveredKeyList() {
-  return Array.from(discoveredKeyInfo.entries()).map(([key, info]) => ({ key, ...info }));
+  return Array.from(discoveredKeyInfo.entries()).map(([key, info]) => ({ key, ...describeTelemetry(info) }));
 }
 
 function log(...args) {
